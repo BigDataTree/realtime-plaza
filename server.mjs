@@ -37,16 +37,23 @@ export function createKingRound({random=Math.random,roundMs=10000,countdownMs=30
   function step(now,players,onCapture){
     const active=players.filter(p=>p.session);
     if(active.length<2){reset();return snapshot(now);}
+    if(phase==='playing'){
+      const present=new Set(active.map(p=>p.key));
+      for(const key of participants)if(!present.has(key))participants.delete(key);
+      if(!present.has(king)){reset();return step(now,players,onCapture);}
+      if(now>=until)for(const p of active)if(p.key!==king&&participants.has(p.key)&&!caught.has(p.key)){p.evade=(p.evade??0)+1;onCapture(p);}
+    }
     if(phase==='waiting'||(phase==='playing'&&now>=until)){
       phase='countdown';until=now+countdownMs;number++;caught=new Set();participants=new Set(active.map(p=>p.key));king=active[Math.floor(random()*active.length)].key;
     }else if(phase==='countdown'&&now>=until){
       if(!active.some(p=>p.key===king)){reset();return step(now,players,onCapture);}
+      const present=new Set(active.map(p=>p.key));for(const key of participants)if(!present.has(key))participants.delete(key);
       phase='playing';until=now+roundMs;
     }
     if(phase==='playing'){
       const k=active.find(p=>p.key===king);
       if(k)for(const p of active){if(p.key===king||!participants.has(p.key)||caught.has(p.key))continue;
-        if(Math.abs(k.x-p.x)<SIZE&&Math.abs(k.y-p.y)<SIZE){caught.add(p.key);p.dx=0;p.dy=0;k.score++;onCapture(k);}
+        if(Math.abs(k.x-p.x)<SIZE&&Math.abs(k.y-p.y)<SIZE){caught.add(p.key);p.dx=0;p.dy=0;k.score+=1+(p.evade??0);p.evade=0;onCapture(k);onCapture(p);}
       }
     }
     return snapshot(now);
@@ -61,10 +68,10 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
   const players=new Map(),byAccount=new Map(),usedTickets=new Map(),sessions=new Map();
   const round=createKingRound(roundOptions);
   const pendingScores=new Map();let flushing=false;
-  const queueScore=p=>{if(p.session)pendingScores.set(p.key,Math.max(p.score,pendingScores.get(p.key)??0));};
+  const queueScore=p=>{if(p.session){p.revision=(p.revision??0)+1;pendingScores.set(p.key,{id:p.key,score:p.score,evade:p.evade??0,revision:p.revision});}};
   async function flushScores(){
     if(flushing||!pendingScores.size)return;flushing=true;
-    const rows=[...pendingScores].slice(0,80).map(([id,score])=>({id,score}));
+    const rows=[...pendingScores.values()].slice(0,60);
     try{
       if(scoreSink)await scoreSink(rows);
       else{
@@ -73,7 +80,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
         const r=await fetch(origin+'/api/games/block-plaza/scores',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({payload:encoded,signature}),signal:AbortSignal.timeout(5000)});
         if(!r.ok)throw Error('score sink '+r.status);
       }
-      for(const row of rows)if(pendingScores.get(row.id)===row.score)pendingScores.delete(row.id);
+      for(const row of rows)if(pendingScores.get(row.id)===row)pendingScores.delete(row.id);
     }catch(error){console.warn('Score sync retry:',error instanceof Error?error.message:'unknown');}
     finally{flushing=false;}
   }
@@ -110,7 +117,8 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
     const occupied=new Set([...players.values()].map(p=>p.slot));
     let slot=0;while(occupied.has(slot))slot++;
     const prior=session?sessions.get(key):null;
-    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??20+Math.random()*(WIDTH-SIZE-40),y:prior?.y??20+Math.random()*(HEIGHT-SIZE-40),dx:0,dy:0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score),classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):'',protocol:protocol===2?2:1,needsFull:true,roster:''};
+    const restored=pendingScores.get(key)??prior??claims;
+    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??20+Math.random()*(WIDTH-SIZE-40),y:prior?.y??20+Math.random()*(HEIGHT-SIZE-40),dx:0,dy:0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score,restored.score??0),evade:restored.evade??0,revision:restored.revision??0,classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):'',protocol:protocol===2?2:1,needsFull:true,roster:''};
     if(session)sessions.set(key,player);
     players.set(ws,player);byAccount.set(claims.sub,ws);
     send(ws,JSON.stringify({type:'welcome',id:player.id,color:colorFor(slot),width:WIDTH,height:HEIGHT,size:SIZE,speed:SPEED,protocol:player.protocol,expires:claims.exp}));
@@ -132,7 +140,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
       if(m?.type==='ping'&&Number.isFinite(m.at))send(ws,JSON.stringify({type:'pong',at:m.at}));
     });
   });
-  let last=performance.now(),ticks=0,previousPositions=new Map();
+  let last=performance.now(),ticks=0,previousPositions=new Map(),roster='';
   const scoreTimer=setInterval(()=>void flushScores(),1000);
   const interval=setInterval(()=>{
     const now=Date.now(),clock=performance.now(),dt=Math.min(0.1,(clock-last)/1000);last=clock;
@@ -151,13 +159,13 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
     // Drop stale detached sessions (persisted scores can be restored using a new ticket).
     if(ticks%100===0)for(const [key,p] of sessions)if(!active.includes(p)&&now-p.lastSeen>120000)sessions.delete(key);
     const king=active.find(p=>p.key===game.king)?.id??null;
-    const rows=active.map(p=>[p.id,Math.round(p.x*10)/10,Math.round(p.y*10)/10,p.slot,p.dx,p.dy,p.seq,p.classCode,p.seat,p.score,round.frozen(p),round.isCaught(p)]);
+    const rows=active.map(p=>[p.id,Math.round(p.x*10)/10,Math.round(p.y*10)/10,p.slot,p.dx,p.dy,p.seq,p.classCode,p.seat,p.score,round.frozen(p),round.isCaught(p),p.evade]);
     ticks++;
-    const roster=JSON.stringify({type:'roster',players:rows.map(p=>[p[3],p[0],p[7],p[8],p[9]])});
-    const next=new Map(rows.map(p=>[p[3],JSON.stringify([p[0],p[1],p[2],p[4],p[5],p[10],p[11]])]));
-    const changed=rows.filter(p=>previousPositions.get(p[3])!==next.get(p[3]));
+    if(!roster||rows.length!==previousPositions.size||rows.some(p=>{const old=previousPositions.get(p[3]);return !old||old[0]!==p[0]||old[7]!==p[7]||old[8]!==p[8]||old[9]!==p[9]||old[12]!==p[12];}))roster=JSON.stringify({type:'roster',players:rows.map(p=>[p[3],p[0],p[7],p[8],p[9],p[12]])});
+    const next=new Map(rows.map(p=>[p[3],p]));
+    const changed=rows.filter(p=>{const old=previousPositions.get(p[3]);return !old||old[0]!==p[0]||old[1]!==p[1]||old[2]!==p[2]||old[4]!==p[4]||old[5]!==p[5]||old[10]!==p[10]||old[11]!==p[11];});
     const kingSlot=rows.find(p=>p[0]===king)?.[3];
-    const delta=encodeFrame(changed,game,kingSlot,false),full=encodeFrame(rows,game,kingSlot,true);
+    const delta=encodeFrame(changed,game,kingSlot,false);let full;
     let legacy;
     for(const [ws,p] of players){
       if(ws.readyState!==WebSocket.OPEN)continue;
@@ -168,8 +176,10 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
         send(ws,legacy);continue;
       }
       const rosterChanged=p.roster!==roster;
+      // Idle clients need only a 5 Hz clock/heartbeat; motion remains at 20 Hz.
+      if(!p.needsFull&&!rosterChanged&&!changed.length&&ticks%4!==0)continue;
       if(rosterChanged){ws.send(roster);p.roster=roster;}
-      ws.send(p.needsFull||rosterChanged||ticks%40===0?full:delta);p.needsFull=false;
+      ws.send(p.needsFull||rosterChanged||ticks%40===0?(full??=encodeFrame(rows,game,kingSlot,true)):delta);p.needsFull=false;
     }
     previousPositions=next;
   },TICK_MS);
