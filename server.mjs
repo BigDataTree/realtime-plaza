@@ -5,6 +5,14 @@ import {WebSocketServer,WebSocket} from 'ws';
 
 const WIDTH=960, HEIGHT=600, SIZE=28, SPEED=210, MAX=80;
 const TICK_MS=50, LEASE_MS=20000;
+// Binary positions: 10-byte header plus 7 bytes per changed slot.
+export function encodeFrame(rows,round,kingSlot,full){
+  const b=Buffer.allocUnsafe(10+rows.length*7);
+  b[0]=2;b[1]=full?1:0;b[2]=round.phase==='playing'?2:round.phase==='countdown'?1:0;b[3]=kingSlot??255;
+  b.writeUInt16LE(Math.min(65535,round.remainingMs),4);b.writeUInt32LE(round.number>>>0,6);
+  rows.forEach((p,i)=>{const n=10+i*7;b[n]=p[3];b.writeUInt16LE(Math.round(p[1]*10),n+1);b.writeUInt16LE(Math.round(p[2]*10),n+3);b[n+5]=(p[4]+1)|((p[5]+1)<<2);b[n+6]=(p[10]?1:0)|(p[11]?2:0);});
+  return b;
+}
 export const colorFor=slot=>`hsl(${slot*137.508%360} 75% 48%)`;
 export function ticket(secret,{sub,exp,jti= randomUUID(),...extra}){
   const encoded=Buffer.from(JSON.stringify({sub,exp,jti,...extra})).toString('base64url');
@@ -85,7 +93,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
     const p=players.get(ws);if(!p)return;
     players.delete(ws);if(byAccount.get(p.sub)===ws)byAccount.delete(p.sub);p.dx=0;p.dy=0;p.lastSeen=Date.now();
   }
-  function auth(ws,raw){
+  function auth(ws,raw,protocol){
     const claims=verify(secret,raw);
     if(!claims||usedTickets.has(claims.jti)){ws.close(1008,'Invalid or expired ticket');return false;}
     usedTickets.set(claims.jti,claims.exp);
@@ -95,17 +103,17 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
     const score=Number.isSafeInteger(claims.score)&&claims.score>=0?claims.score:0;
     if(previous){
       if(previous.key!==key){ws.close(1008,'Account changed');return false;}
-      previous.expires=claims.exp;return true;
+      previous.expires=claims.exp;if(previous.protocol===2)send(ws,JSON.stringify({type:'renewed',expires:claims.exp}));return true;
     }
     const old=byAccount.get(claims.sub);if(old){remove(old);old.close(1008,'Replaced by new connection');}
     if(players.size>=MAX){ws.close(1013,'Plaza full');return false;}
     const occupied=new Set([...players.values()].map(p=>p.slot));
     let slot=0;while(occupied.has(slot))slot++;
     const prior=session?sessions.get(key):null;
-    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??20+Math.random()*(WIDTH-SIZE-40),y:prior?.y??20+Math.random()*(HEIGHT-SIZE-40),dx:0,dy:0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score),classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):''};
+    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??20+Math.random()*(WIDTH-SIZE-40),y:prior?.y??20+Math.random()*(HEIGHT-SIZE-40),dx:0,dy:0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score),classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):'',protocol:protocol===2?2:1,needsFull:true,roster:''};
     if(session)sessions.set(key,player);
     players.set(ws,player);byAccount.set(claims.sub,ws);
-    send(ws,JSON.stringify({type:'welcome',id:player.id,color:colorFor(slot),width:WIDTH,height:HEIGHT,size:SIZE,speed:SPEED}));
+    send(ws,JSON.stringify({type:'welcome',id:player.id,color:colorFor(slot),width:WIDTH,height:HEIGHT,size:SIZE,speed:SPEED,protocol:player.protocol,expires:claims.exp}));
     return true;
   }
   wss.on('connection',ws=>{
@@ -116,7 +124,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
       const now=Date.now();if(now-windowStart>=1000){rate=0;windowStart=now;}
       if(++rate>60){ws.close(1008,'Too many messages');return;}
       let m;try{m=JSON.parse(data.toString());}catch{return;}
-      if(m?.type==='auth'){auth(ws,m.ticket);return;}
+      if(m?.type==='auth'){auth(ws,m.ticket,m.protocol);return;}
       const p=players.get(ws);if(!p||p.expires<=now){ws.close(1008,'Session expired');return;}
       if(m?.type==='input'&&[-1,0,1].includes(m.dx)&&[-1,0,1].includes(m.dy)&&Number.isSafeInteger(m.seq)&&m.seq>p.seq){
         p.dx=m.dx;p.dy=m.dy;p.seq=m.seq;p.lastInput=now;
@@ -124,7 +132,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
       if(m?.type==='ping'&&Number.isFinite(m.at))send(ws,JSON.stringify({type:'pong',at:m.at}));
     });
   });
-  let last=performance.now(),ticks=0;
+  let last=performance.now(),ticks=0,previousPositions=new Map();
   const scoreTimer=setInterval(()=>void flushScores(),1000);
   const interval=setInterval(()=>{
     const now=Date.now(),clock=performance.now(),dt=Math.min(0.1,(clock-last)/1000);last=clock;
@@ -143,8 +151,27 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink}){
     // Drop stale detached sessions (persisted scores can be restored using a new ticket).
     if(ticks%100===0)for(const [key,p] of sessions)if(!active.includes(p)&&now-p.lastSeen>120000)sessions.delete(key);
     const king=active.find(p=>p.key===game.king)?.id??null;
-    const state=JSON.stringify({type:'state',tick:++ticks,at:now,round:{phase:game.phase,number:game.number,remainingMs:game.remainingMs,king},players:[...players.values()].map(p=>[p.id,Math.round(p.x*10)/10,Math.round(p.y*10)/10,p.slot,p.dx,p.dy,p.seq,p.classCode,p.seat,p.score,round.frozen(p),round.isCaught(p)])});
-    for(const ws of players.keys())send(ws,state);
+    const rows=active.map(p=>[p.id,Math.round(p.x*10)/10,Math.round(p.y*10)/10,p.slot,p.dx,p.dy,p.seq,p.classCode,p.seat,p.score,round.frozen(p),round.isCaught(p)]);
+    ticks++;
+    const roster=JSON.stringify({type:'roster',players:rows.map(p=>[p[3],p[0],p[7],p[8],p[9]])});
+    const next=new Map(rows.map(p=>[p[3],JSON.stringify([p[0],p[1],p[2],p[4],p[5],p[10],p[11]])]));
+    const changed=rows.filter(p=>previousPositions.get(p[3])!==next.get(p[3]));
+    const kingSlot=rows.find(p=>p[0]===king)?.[3];
+    const delta=encodeFrame(changed,game,kingSlot,false),full=encodeFrame(rows,game,kingSlot,true);
+    let legacy;
+    for(const [ws,p] of players){
+      if(ws.readyState!==WebSocket.OPEN)continue;
+      // Skip stale frames rather than queue them. The next successful send is a full snapshot.
+      if(ws.bufferedAmount>2048){p.needsFull=true;continue;}
+      if(p.protocol!==2){
+        legacy??=JSON.stringify({type:'state',tick:ticks,at:now,round:{phase:game.phase,number:game.number,remainingMs:game.remainingMs,king},players:rows});
+        send(ws,legacy);continue;
+      }
+      const rosterChanged=p.roster!==roster;
+      if(rosterChanged){ws.send(roster);p.roster=roster;}
+      ws.send(p.needsFull||rosterChanged||ticks%40===0?full:delta);p.needsFull=false;
+    }
+    previousPositions=next;
   },TICK_MS);
   return {server,listen:()=>new Promise(resolve=>server.listen(port,'0.0.0.0',()=>resolve(server.address().port))),close:async()=>{clearInterval(interval);clearInterval(scoreTimer);for(const ws of wss.clients)ws.terminate();await flushScores();await new Promise(resolve=>server.close(resolve));}};
 }
