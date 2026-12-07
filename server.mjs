@@ -32,13 +32,29 @@ function verify(secret,value){
 }
 // The only authoritative collision and round state lives here, never in clients.
 const ARENA_RADIUS=HEIGHT/2;
-function keepInsideCircle(player){
-  const dx=player.x+SIZE/2-WIDTH/2,dy=player.y+SIZE/2-HEIGHT/2;
-  const distance=Math.hypot(dx,dy),limit=ARENA_RADIUS-SIZE/2;
-  if(distance>limit){
-    player.x=(WIDTH-SIZE)/2+dx*limit/distance;
-    player.y=(HEIGHT-SIZE)/2+dy*limit/distance;
+const ELECTRON_ACCELERATION=420, ELECTRON_MAX_SPEED=420;
+export function moveElectron(player,dt){
+  const cx=(WIDTH-SIZE)/2,cy=(HEIGHT-SIZE)/2,radius=ARENA_RADIUS-SIZE/2;
+  const thrust=Math.hypot(player.dx,player.dy)||1;
+  let vx=player.vx+player.dx/thrust*ELECTRON_ACCELERATION*dt;
+  let vy=player.vy+player.dy/thrust*ELECTRON_ACCELERATION*dt;
+  const speed=Math.hypot(vx,vy);
+  if(speed>ELECTRON_MAX_SPEED){vx*=ELECTRON_MAX_SPEED/speed;vy*=ELECTRON_MAX_SPEED/speed;}
+  let x=player.x-cx,y=player.y-cy,remaining=dt;
+  // Advance to each impact, reflect the normal velocity, then use the remaining time.
+  for(let impacts=0;remaining>0&&impacts<16;impacts++){
+    const nextX=x+vx*remaining,nextY=y+vy*remaining;
+    if(Math.hypot(nextX,nextY)<=radius){x=nextX;y=nextY;break;}
+    const speed2=vx*vx+vy*vy,dot=x*vx+y*vy;
+    const hit=Math.max(0,(-dot+Math.sqrt(Math.max(0,dot*dot+speed2*(radius*radius-x*x-y*y))))/speed2);
+    x+=vx*hit;y+=vy*hit;remaining-=hit;
+    const length=Math.hypot(x,y),nx=x/length,ny=y/length;
+    const normal=vx*nx+vy*ny;
+    vx-=2*normal*nx;vy-=2*normal*ny;
+    // Keep near-tangent contacts numerically inside before the next impact.
+    x=nx*(radius-0.0001);y=ny*(radius-0.0001);
   }
+  Object.assign(player,{x:x+cx,y:y+cy,vx,vy});
 }
 function spawnInCircle(){
   const angle=Math.random()*Math.PI*2,radius=Math.sqrt(Math.random())*(ARENA_RADIUS-SIZE/2-20);
@@ -67,7 +83,7 @@ export function createKingRound({circular=false,random=Math.random,roundMs=10000
       const k=active.find(p=>p.key===king);
       if(k)for(const p of active){if(p.key===king||!participants.has(p.key)||caught.has(p.key))continue;
         const dx=k.x-p.x,dy=k.y-p.y;
-        if(circular?Math.hypot(dx,dy)<SIZE:Math.abs(dx)<SIZE&&Math.abs(dy)<SIZE){caught.add(p.key);p.dx=0;p.dy=0;k.score+=1+(p.evade??0);p.evade=0;onCapture(k);onCapture(p);}
+        if(circular?Math.hypot(dx,dy)<SIZE:Math.abs(dx)<SIZE&&Math.abs(dy)<SIZE){caught.add(p.key);p.dx=0;p.dy=0;if(circular){p.vx=0;p.vy=0;}k.score+=1+(p.evade??0);p.evade=0;onCapture(k);onCapture(p);}
       }
     }
     return snapshot(now);
@@ -99,7 +115,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     finally{flushing=false;}
   }
   const server=createServer((req,res)=>{
-    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle'}:{})}));}
+    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'inertia'}:{})}));}
     res.writeHead(404);res.end();
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
@@ -133,7 +149,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     const prior=session?sessions.get(key):null;
     const restored=pendingScores.get(key)??prior??claims;
     const spawn=circular?spawnInCircle():{x:20+Math.random()*(WIDTH-SIZE-40),y:20+Math.random()*(HEIGHT-SIZE-40)};
-    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??spawn.x,y:prior?.y??spawn.y,dx:0,dy:0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score,restored.score??0),evade:restored.evade??0,revision:restored.revision??0,classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):'',protocol:protocol===2?2:1,needsFull:true,roster:''};
+    const player={id:prior?.id??randomUUID(),sub:claims.sub,session,key,slot,x:prior?.x??spawn.x,y:prior?.y??spawn.y,dx:0,dy:0,vx:prior?.vx??0,vy:prior?.vy??0,seq:0,expires:claims.exp,lastInput:Date.now(),lastSeen:Date.now(),score:Math.max(prior?.score??0,score,restored.score??0),evade:restored.evade??0,revision:restored.revision??0,classCode:typeof claims.classCode==='string'?claims.classCode.slice(0,8):'',seat:typeof claims.seat==='string'?claims.seat.slice(0,8):'',protocol:protocol===2?2:1,needsFull:true,roster:''};
     if(session)sessions.set(key,player);
     players.set(ws,player);byAccount.set(claims.sub,ws);
     send(ws,JSON.stringify({type:'welcome',id:player.id,color:colorFor(slot),width:WIDTH,height:HEIGHT,size:SIZE,speed:SPEED,protocol:player.protocol,expires:claims.exp}));
@@ -165,14 +181,14 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     const game=round.step(now,active,queueScore);
     for(const [ws,p] of players){
       if(p.expires<=now){remove(ws);ws.close(1008,'Session expired');continue;}
-      if(now-p.lastInput>1000||round.frozen(p)){p.dx=0;p.dy=0;}
-      const len=Math.hypot(p.dx,p.dy)||1;
-      p.x+=p.dx/len*SPEED*dt;
-      p.y+=p.dy/len*SPEED*dt;
-      if(circular)keepInsideCircle(p);
-      else{
-        p.x=Math.max(0,Math.min(WIDTH-SIZE,p.x));
-        p.y=Math.max(0,Math.min(HEIGHT-SIZE,p.y));
+      const frozen=round.frozen(p);
+      if(now-p.lastInput>1000||frozen){p.dx=0;p.dy=0;}
+      if(circular){
+        if(!frozen)moveElectron(p,dt);
+      }else{
+        const len=Math.hypot(p.dx,p.dy)||1;
+        p.x=Math.max(0,Math.min(WIDTH-SIZE,p.x+p.dx/len*SPEED*dt));
+        p.y=Math.max(0,Math.min(HEIGHT-SIZE,p.y+p.dy/len*SPEED*dt));
       }
     }
     // One shared snapshot per tick, no SQL or HTTP polling in the movement loop.
