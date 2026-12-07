@@ -56,9 +56,14 @@ export function stepElectrons(players,dt){
       const thrust=ELECTRON_ACCELERATION/(Math.hypot(p.dx,p.dy)||1);
       p.vx+=(forces[i].x+p.dx*thrust)*step;p.vy+=(forces[i].y+p.dy*thrust)*step;
       p.x+=p.vx*step;p.y+=p.vy*step;
-      // The circle is a marker, not a wall. Rejoin after fully leaving the arena.
-      if(Math.hypot(p.x-cx,p.y-cy)>ARENA_RADIUS+SIZE/2){
-        Object.assign(p,spawnInCircle(),{vx:0,vy:0});
+      const dx=p.x-cx,dy=p.y-cy;
+      const distance=Math.hypot(dx,dy),limit=ARENA_RADIUS-SIZE/2;
+      if(distance>=limit){
+        const nx=dx/distance,ny=dy/distance;
+        p.x=cx+nx*limit;p.y=cy+ny*limit;
+        // The wall cancels outward motion while preserving tangential and inward motion.
+        const outward=Math.max(0,p.vx*nx+p.vy*ny);
+        p.vx-=outward*nx;p.vy-=outward*ny;
       }
     });
   }
@@ -122,7 +127,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     finally{flushing=false;}
   }
   const server=createServer((req,res)=>{
-    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb'}:{})}));}
+    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb',boundary:'constrained'}:{})}));}
     res.writeHead(404);res.end();
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
