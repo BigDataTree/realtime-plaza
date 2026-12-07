@@ -10,7 +10,7 @@ export function encodeFrame(rows,round,kingSlot,full){
   const b=Buffer.allocUnsafe(10+rows.length*7);
   b[0]=2;b[1]=full?1:0;b[2]=round.phase==='playing'?2:round.phase==='countdown'?1:0;b[3]=kingSlot??255;
   b.writeUInt16LE(Math.min(65535,round.remainingMs),4);b.writeUInt32LE(round.number>>>0,6);
-  rows.forEach((p,i)=>{const n=10+i*7;b[n]=p[3];b.writeUInt16LE(Math.round(p[1]*10),n+1);b.writeUInt16LE(Math.round(p[2]*10),n+3);b[n+5]=(p[4]+1)|((p[5]+1)<<2);b[n+6]=(p[10]?1:0)|(p[11]?2:0);});
+  rows.forEach((p,i)=>{const n=10+i*7;b[n]=p[3];b.writeInt16LE(Math.round(p[1]*10),n+1);b.writeInt16LE(Math.round(p[2]*10),n+3);b[n+5]=(p[4]+1)|((p[5]+1)<<2);b[n+6]=(p[10]?1:0)|(p[11]?2:0);});
   return b;
 }
 export const colorFor=slot=>`hsl(${slot*137.508%360} 75% 48%)`;
@@ -32,29 +32,36 @@ function verify(secret,value){
 }
 // The only authoritative collision and round state lives here, never in clients.
 const ARENA_RADIUS=HEIGHT/2;
-const ELECTRON_ACCELERATION=420, ELECTRON_MAX_SPEED=420;
-export function moveElectron(player,dt){
-  const cx=(WIDTH-SIZE)/2,cy=(HEIGHT-SIZE)/2,radius=ARENA_RADIUS-SIZE/2;
-  const thrust=Math.hypot(player.dx,player.dy)||1;
-  let vx=player.vx+player.dx/thrust*ELECTRON_ACCELERATION*dt;
-  let vy=player.vy+player.dy/thrust*ELECTRON_ACCELERATION*dt;
-  const speed=Math.hypot(vx,vy);
-  if(speed>ELECTRON_MAX_SPEED){vx*=ELECTRON_MAX_SPEED/speed;vy*=ELECTRON_MAX_SPEED/speed;}
-  let x=player.x-cx,y=player.y-cy,remaining=dt;
-  // Advance to each impact, reflect the normal velocity, then use the remaining time.
-  for(let impacts=0;remaining>0&&impacts<16;impacts++){
-    const nextX=x+vx*remaining,nextY=y+vy*remaining;
-    if(Math.hypot(nextX,nextY)<=radius){x=nextX;y=nextY;break;}
-    const speed2=vx*vx+vy*vy,dot=x*vx+y*vy;
-    const hit=Math.max(0,(-dot+Math.sqrt(Math.max(0,dot*dot+speed2*(radius*radius-x*x-y*y))))/speed2);
-    x+=vx*hit;y+=vy*hit;remaining-=hit;
-    const length=Math.hypot(x,y),nx=x/length,ny=y/length;
-    const normal=vx*nx+vy*ny;
-    vx-=2*normal*nx;vy-=2*normal*ny;
-    // Keep near-tangent contacts numerically inside before the next impact.
-    x=nx*(radius-0.0001);y=ny*(radius-0.0001);
+const ELECTRON_ACCELERATION=420, NUCLEAR_STRENGTH=1_800_000, ELECTRON_STRENGTH=160_000;
+const FORCE_CORE=SIZE;
+export function stepElectrons(players,dt){
+  const cx=(WIDTH-SIZE)/2,cy=(HEIGHT-SIZE)/2;
+  const steps=Math.max(1,Math.ceil(dt/.01)),step=dt/steps;
+  for(let tick=0;tick<steps;tick++){
+    const forces=players.map(p=>{
+      const dx=cx-p.x,dy=cy-p.y;
+      const scale=NUCLEAR_STRENGTH/Math.max(FORCE_CORE,Math.hypot(dx,dy))**3;
+      return {x:dx*scale,y:dy*scale};
+    });
+    for(let i=0;i<players.length;i++){
+      for(let j=i+1;j<players.length;j++){
+        const dx=players[i].x-players[j].x,dy=players[i].y-players[j].y;
+        const scale=ELECTRON_STRENGTH/Math.max(FORCE_CORE,Math.hypot(dx,dy))**3;
+        forces[i].x+=dx*scale;forces[i].y+=dy*scale;
+        forces[j].x-=dx*scale;forces[j].y-=dy*scale;
+      }
+    }
+    players.forEach((p,i)=>{
+      if(p.frozen)return;
+      const thrust=ELECTRON_ACCELERATION/(Math.hypot(p.dx,p.dy)||1);
+      p.vx+=(forces[i].x+p.dx*thrust)*step;p.vy+=(forces[i].y+p.dy*thrust)*step;
+      p.x+=p.vx*step;p.y+=p.vy*step;
+      // The circle is a marker, not a wall. Rejoin after fully leaving the arena.
+      if(Math.hypot(p.x-cx,p.y-cy)>ARENA_RADIUS+SIZE/2){
+        Object.assign(p,spawnInCircle(),{vx:0,vy:0});
+      }
+    });
   }
-  Object.assign(player,{x:x+cx,y:y+cy,vx,vy});
 }
 function spawnInCircle(){
   const angle=Math.random()*Math.PI*2,radius=Math.sqrt(Math.random())*(ARENA_RADIUS-SIZE/2-20);
@@ -115,7 +122,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     finally{flushing=false;}
   }
   const server=createServer((req,res)=>{
-    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'inertia'}:{})}));}
+    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb'}:{})}));}
     res.writeHead(404);res.end();
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
@@ -184,13 +191,14 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
       const frozen=round.frozen(p);
       if(now-p.lastInput>1000||frozen){p.dx=0;p.dy=0;}
       if(circular){
-        if(!frozen)moveElectron(p,dt);
+        p.frozen=frozen;
       }else{
         const len=Math.hypot(p.dx,p.dy)||1;
         p.x=Math.max(0,Math.min(WIDTH-SIZE,p.x+p.dx/len*SPEED*dt));
         p.y=Math.max(0,Math.min(HEIGHT-SIZE,p.y+p.dy/len*SPEED*dt));
       }
     }
+    if(circular)stepElectrons(active,dt);
     // One shared snapshot per tick, no SQL or HTTP polling in the movement loop.
     // Drop stale detached sessions (persisted scores can be restored using a new ticket).
     if(ticks%100===0)for(const [key,p] of sessions)if(!active.includes(p)&&now-p.lastSeen>120000)sessions.delete(key);
