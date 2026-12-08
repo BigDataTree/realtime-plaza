@@ -95,13 +95,13 @@ export function createKingRound({circular=false,random=Math.random,roundMs=10000
       const k=active.find(p=>p.key===king);
       if(k)for(const p of active){if(p.key===king||!participants.has(p.key)||caught.has(p.key))continue;
         const dx=k.x-p.x,dy=k.y-p.y;
-        if(circular?Math.hypot(dx,dy)<SIZE:Math.abs(dx)<SIZE&&Math.abs(dy)<SIZE){caught.add(p.key);p.dx=0;p.dy=0;if(circular){p.vx=0;p.vy=0;}k.score+=1+(p.evade??0);p.evade=0;onCapture(k);onCapture(p);}
+        if(circular?Math.hypot(dx,dy)<SIZE:Math.abs(dx)<SIZE&&Math.abs(dy)<SIZE){caught.add(p.key);if(!circular){p.dx=0;p.dy=0;}k.score+=1+(p.evade??0);p.evade=0;onCapture(k);onCapture(p);}
       }
     }
     return snapshot(now);
   }
   function snapshot(now){return {phase,number,remainingMs:Math.max(0,until-now),king};}
-  function frozen(p){return Boolean(p.session&&(phase==='countdown'||(phase==='playing'&&(!participants.has(p.key)||caught.has(p.key)))));}
+  function frozen(p){return Boolean(p.session&&(phase==='countdown'||(phase==='playing'&&(!participants.has(p.key)||(!circular&&caught.has(p.key)))) ));}
   return {step,snapshot,frozen,isCaught:p=>caught.has(p.key)};
 }
 export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circular=false}){
