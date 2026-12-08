@@ -32,15 +32,16 @@ function verify(secret,value){
 }
 // The only authoritative collision and round state lives here, never in clients.
 const ARENA_RADIUS=HEIGHT/2;
-const ELECTRON_ACCELERATION=420, NUCLEAR_STRENGTH=1_800_000, ELECTRON_STRENGTH=160_000;
+const ELECTRON_ACCELERATION=420, ELECTRON_STRENGTH=160_000;
 const FORCE_CORE=SIZE;
 export function stepElectrons(players,dt){
   const cx=(WIDTH-SIZE)/2,cy=(HEIGHT-SIZE)/2;
+  const nuclearStrength=players.length*ELECTRON_STRENGTH;
   const steps=Math.max(1,Math.ceil(dt/.01)),step=dt/steps;
   for(let tick=0;tick<steps;tick++){
     const forces=players.map(p=>{
       const dx=cx-p.x,dy=cy-p.y;
-      const scale=NUCLEAR_STRENGTH/Math.max(FORCE_CORE,Math.hypot(dx,dy))**3;
+      const scale=nuclearStrength/Math.max(FORCE_CORE,Math.hypot(dx,dy))**3;
       return {x:dx*scale,y:dy*scale};
     });
     for(let i=0;i<players.length;i++){
@@ -127,7 +128,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     finally{flushing=false;}
   }
   const server=createServer((req,res)=>{
-    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb',boundary:'constrained'}:{})}));}
+    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb',boundary:'constrained',atomicNumber:players.size}:{})}));}
     res.writeHead(404);res.end();
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
