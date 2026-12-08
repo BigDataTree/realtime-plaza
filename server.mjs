@@ -73,7 +73,7 @@ function spawnInCircle(){
   const angle=Math.random()*Math.PI*2,radius=Math.sqrt(Math.random())*(ARENA_RADIUS-SIZE/2-20);
   return {x:(WIDTH-SIZE)/2+Math.cos(angle)*radius,y:(HEIGHT-SIZE)/2+Math.sin(angle)*radius};
 }
-export function createKingRound({circular=false,random=Math.random,roundMs=10000,countdownMs=3000}={}){
+export function createKingRound({circular=false,random=Math.random,roundMs=10000,countdownMs=circular?0:3000}={}){
   let phase='waiting',until=0,king=null,number=0,participants=new Set(),caught=new Set();
   function reset(){phase='waiting';until=0;king=null;participants.clear();caught.clear();}
   function step(now,players,onCapture){
@@ -86,7 +86,7 @@ export function createKingRound({circular=false,random=Math.random,roundMs=10000
       if(now>=until)for(const p of active)if(p.key!==king&&participants.has(p.key)&&!caught.has(p.key)){p.evade=(p.evade??0)+1;onCapture(p);}
     }
     if(phase==='waiting'||(phase==='playing'&&now>=until)){
-      phase='countdown';until=now+countdownMs;number++;caught=new Set();participants=new Set(active.map(p=>p.key));king=active[Math.floor(random()*active.length)].key;
+      phase=countdownMs>0?'countdown':'playing';until=now+(countdownMs>0?countdownMs:roundMs);number++;caught=new Set();participants=new Set(active.map(p=>p.key));king=active[Math.floor(random()*active.length)].key;
     }else if(phase==='countdown'&&now>=until){
       if(!active.some(p=>p.key===king)){reset();return step(now,players,onCapture);}
       const present=new Set(active.map(p=>p.key));for(const key of participants)if(!present.has(key))participants.delete(key);
@@ -128,7 +128,7 @@ export function createPlaza({secret,origin,port=0,roundOptions,scoreSink,circula
     finally{flushing=false;}
   }
   const server=createServer((req,res)=>{
-    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:3000,...(circular?{arena:'circle',motion:'coulomb',boundary:'constrained',atomicNumber:players.size}:{})}));}
+    if(req.method==='GET'&&req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,online:players.size,tickHz:20,capacity:MAX,mode:'king',roundMs:10000,countdownMs:circular?0:3000,...(circular?{arena:'circle',motion:'coulomb',boundary:'constrained',atomicNumber:players.size}:{})}));}
     res.writeHead(404);res.end();
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
